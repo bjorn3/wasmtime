@@ -286,6 +286,9 @@ impl JITModule {
                                     .iter()
                                     .rev() // Try last lookup function first
                                     .find_map(|lookup| lookup(&name))
+                                    .unwrap() //FIXME
+                                    .cast_mut()
+                                    .cast()
                             }))
                         })
                         .symbol_addr()
@@ -783,7 +786,7 @@ impl TlsId {
         Self(NEXT_TLS_ID.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn native(lookup_symbol: Box<dyn Fn() -> Option<*const u8> + Send + Sync>) -> Self {
+    fn native(lookup_symbol: Box<dyn Fn() -> *mut c_void + Send + Sync>) -> Self {
         let id = TlsId::new();
         TLS_DEF
             .lock()
@@ -800,7 +803,7 @@ impl TlsId {
 
 enum TlsDef {
     Template(CompiledBlob),
-    Native(Box<dyn Fn() -> Option<*const u8> + Send + Sync>),
+    Native(Box<dyn Fn() -> *mut c_void + Send + Sync>),
 }
 
 static TLS_DEF: Mutex<BTreeMap<TlsId, TlsDef>> = Mutex::new(BTreeMap::new());
@@ -831,7 +834,7 @@ unsafe extern "C" fn tls_get_addr(id: &TlsId) -> *mut c_void {
                         unsafe { *data.get().cast::<*mut [u8]>() }.cast::<c_void>()
                     })
                 }
-                TlsDef::Native(symbol_lookup) => symbol_lookup().unwrap().cast_mut().cast(),
+                TlsDef::Native(symbol_lookup) => symbol_lookup(),
             }
         })
     })
