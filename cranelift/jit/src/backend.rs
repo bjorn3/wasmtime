@@ -21,8 +21,9 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::io::Write;
-use std::sync::Mutex;
+use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::{ptr, slice};
 use target_lexicon::{Architecture, PointerWidth};
 
@@ -33,8 +34,7 @@ const READONLY_DATA_ALIGNMENT: u64 = 0x1;
 pub struct JITBuilder {
     isa: OwnedTargetIsa,
     symbols: HashMap<String, SendWrapper<*const u8>>,
-    lookup_symbols: Vec<Box<dyn Fn(&str) -> Option<*const u8> + Send>>,
-    lookup_tls_symbols: Vec<Box<dyn Fn(&str) -> Option<(usize, usize)> + Send>>,
+    lookup_symbols: Vec<Box<dyn Fn(&str) -> Option<*const u8> + Send + Sync>>,
     libcall_names: Box<dyn Fn(ir::LibCall) -> String + Send + Sync>,
     memory: Option<Box<dyn JITMemoryProvider + Send>>,
 }
@@ -111,7 +111,6 @@ impl JITBuilder {
             isa,
             symbols,
             lookup_symbols,
-            lookup_tls_symbols: vec![],
             libcall_names,
             memory: None,
         }
@@ -159,22 +158,9 @@ impl JITBuilder {
     /// symbol table. Symbol lookup fn's are called in reverse of the order in which they were added.
     pub fn symbol_lookup_fn(
         &mut self,
-        symbol_lookup_fn: Box<dyn Fn(&str) -> Option<*const u8> + Send>,
+        symbol_lookup_fn: Box<dyn Fn(&str) -> Option<*const u8> + Send + Sync>,
     ) -> &mut Self {
         self.lookup_symbols.push(symbol_lookup_fn);
-        self
-    }
-
-    /// Add a lookup fn for TLS symbols.
-    ///
-    /// Symbol lookup fn's are used to lookup the module id and offset of symbols when they couldn't
-    /// be found in the internal symbol table. Symbol lookup fn's are called in reverse of the order
-    /// in which they were added.
-    pub fn tls_symbol_lookup_fn(
-        &mut self,
-        symbol_lookup_fn: Box<dyn Fn(&str) -> Option<(usize, usize)> + Send>,
-    ) -> &mut Self {
-        self.lookup_tls_symbols.push(symbol_lookup_fn);
         self
     }
 
@@ -201,9 +187,8 @@ unsafe impl<T> Send for SendWrapper<T> {}
 pub struct JITModule {
     isa: OwnedTargetIsa,
     symbols: RefCell<HashMap<String, SendWrapper<*const u8>>>,
-    tls_symbols: RefCell<HashMap<String, (usize, usize)>>,
-    lookup_symbols: Vec<Box<dyn Fn(&str) -> Option<*const u8> + Send>>,
-    lookup_tls_symbols: Vec<Box<dyn Fn(&str) -> Option<(usize, usize)> + Send>>,
+    tls_symbols: RefCell<HashMap<String, TlsId>>,
+    lookup_symbols: Arc<Vec<Box<dyn Fn(&str) -> Option<*const u8> + Send + Sync>>>,
     libcall_names: Box<dyn Fn(ir::LibCall) -> String + Send + Sync>,
     memory: Box<dyn JITMemoryProvider + Send>,
     declarations: ModuleDeclarations,
@@ -243,23 +228,6 @@ impl JITModule {
                     vac.insert(SendWrapper(ptr));
                 }
                 ptr
-            }
-        }
-    }
-
-    fn lookup_tls_symbol(&self, name: &str) -> Option<(usize, usize)> {
-        match self.tls_symbols.borrow_mut().entry(name.to_owned()) {
-            std::collections::hash_map::Entry::Occupied(occ) => Some(*occ.get()),
-            std::collections::hash_map::Entry::Vacant(vac) => {
-                let res = self
-                    .lookup_tls_symbols
-                    .iter()
-                    .rev() // Try last lookup function first
-                    .find_map(|lookup| lookup(name));
-                if let Some(ptr) = res {
-                    vac.insert(ptr);
-                }
-                res
             }
         }
     }
@@ -306,9 +274,22 @@ impl JITModule {
                 let name = name
                     .as_ref()
                     .expect("anonymous symbol must be defined locally");
-                if tls && let Some((module, offset)) = self.lookup_tls_symbol(name) {
-                    TlsId::native(module, offset).symbol_addr()
-                } else if !tls && let Some(ptr) = self.lookup_symbol(name) {
+                if tls {
+                    self.tls_symbols
+                        .borrow_mut()
+                        .entry(name.to_owned())
+                        .or_insert_with(|| {
+                            let lookup_symbols = Arc::clone(&self.lookup_symbols);
+                            let name = name.to_owned();
+                            TlsId::native(Box::new(move || {
+                                lookup_symbols
+                                    .iter()
+                                    .rev() // Try last lookup function first
+                                    .find_map(|lookup| lookup(&name))
+                            }))
+                        })
+                        .symbol_addr()
+                } else if let Some(ptr) = self.lookup_symbol(name) {
                     ptr
                 } else if linkage == Linkage::Preemptible {
                     0 as *const u8
@@ -409,8 +390,12 @@ impl JITModule {
             if decl.tls {
                 let id = self.compiled_tls_objects[data]
                     .expect("data object must be compiled before it can be finalized");
-                TLS_TEMPLATE.lock().unwrap()[&id]
-                    .perform_relocations(|name, tls| self.get_address_inner(name, tls));
+                match &TLS_DEF.lock().unwrap()[&id] {
+                    TlsDef::Template(template) => {
+                        template.perform_relocations(|name, tls| self.get_address_inner(name, tls));
+                    }
+                    TlsDef::Native(_) => {}
+                }
             } else {
                 let data = self.compiled_data_objects[data]
                     .as_ref()
@@ -445,8 +430,7 @@ impl JITModule {
             isa: builder.isa,
             symbols: RefCell::new(builder.symbols),
             tls_symbols: RefCell::new(HashMap::new()),
-            lookup_symbols: builder.lookup_symbols,
-            lookup_tls_symbols: builder.lookup_tls_symbols,
+            lookup_symbols: Arc::new(builder.lookup_symbols),
             libcall_names: builder.libcall_names,
             memory,
             declarations: ModuleDeclarations::default(),
@@ -719,7 +703,10 @@ impl Module for JITModule {
         if decl.tls {
             let tls_id = TlsId::new();
             self.compiled_tls_objects[id] = Some(tls_id);
-            TLS_TEMPLATE.lock().unwrap().insert(tls_id, compiled_blob);
+            TLS_DEF
+                .lock()
+                .unwrap()
+                .insert(tls_id, TlsDef::Template(compiled_blob));
         } else {
             self.compiled_data_objects[id] = Some(compiled_blob);
         }
@@ -796,9 +783,12 @@ impl TlsId {
         Self(NEXT_TLS_ID.fetch_add(1, Ordering::Relaxed))
     }
 
-    fn native(module: usize, offset: usize) -> Self {
+    fn native(lookup_symbol: Box<dyn Fn() -> Option<*const u8> + Send + Sync>) -> Self {
         let id = TlsId::new();
-        TLS_NATIVE.lock().unwrap().insert(id, (module, offset));
+        TLS_DEF
+            .lock()
+            .unwrap()
+            .insert(id, TlsDef::Native(lookup_symbol));
         id
     }
 
@@ -808,34 +798,41 @@ impl TlsId {
     }
 }
 
-static TLS_TEMPLATE: Mutex<BTreeMap<TlsId, CompiledBlob>> = Mutex::new(BTreeMap::new());
-static TLS_NATIVE: Mutex<BTreeMap<TlsId, (usize, usize)>> = Mutex::new(BTreeMap::new());
+enum TlsDef {
+    Template(CompiledBlob),
+    Native(Box<dyn Fn() -> Option<*const u8> + Send + Sync>),
+}
+
+static TLS_DEF: Mutex<BTreeMap<TlsId, TlsDef>> = Mutex::new(BTreeMap::new());
 
 thread_local! {
-    static TLS_DATA: RefCell<BTreeMap<TlsId, UnsafeCell<Box<[u8]>>>> = RefCell::new(BTreeMap::new());
+    static TLS_PTR: RefCell<BTreeMap<TlsId, *mut c_void>> = RefCell::new(BTreeMap::new());
+    static TLS_DATA: RefCell<Vec<UnsafeCell<Box<[MaybeUninit<u8>]>>>> = RefCell::new(Vec::new());
 }
 
 unsafe extern "C" fn tls_get_addr(id: &TlsId) -> *mut c_void {
     println!("{:p} {:x?}", id, *id);
 
-    if let Some(&(module, offset)) = TLS_NATIVE.lock().unwrap().get(id) {
-        unsafe extern "C" {
-            fn __tls_get_addr(p: &[usize; 2]) -> *mut c_void;
-        }
-        return unsafe { __tls_get_addr(&[module, offset]) };
-    }
-
-    TLS_DATA.with_borrow_mut(|tls_data| {
-        let data: *mut Box<[u8]> = tls_data
-            .entry(*id)
-            .or_insert_with(|| {
-                let tls_template = TLS_TEMPLATE.lock().unwrap();
-                let template = &tls_template[id];
-                let template_data =
-                    unsafe { slice::from_raw_parts(template.ptr(), template.size()) };
-                UnsafeCell::new(template_data.to_vec().into_boxed_slice())
-            })
-            .get();
-        unsafe { *data.cast::<*mut [u8]>() }.cast()
+    TLS_PTR.with_borrow_mut(|tls_ptr| {
+        *tls_ptr.entry(*id).or_insert_with(|| {
+            let tls_template = TLS_DEF.lock().unwrap();
+            match &tls_template[id] {
+                TlsDef::Template(template) => {
+                    let template_data = unsafe {
+                        slice::from_raw_parts(
+                            template.ptr().cast::<MaybeUninit<u8>>(),
+                            template.size(),
+                        )
+                    };
+                    let data: UnsafeCell<Box<[MaybeUninit<u8>]>> =
+                        UnsafeCell::new(template_data.to_vec().into_boxed_slice());
+                    TLS_DATA.with_borrow_mut(|tls_data| {
+                        let data = tls_data.push_mut(data);
+                        unsafe { *data.get().cast::<*mut [u8]>() }.cast::<c_void>()
+                    })
+                }
+                TlsDef::Native(symbol_lookup) => symbol_lookup().unwrap().cast_mut().cast(),
+            }
+        })
     })
 }
