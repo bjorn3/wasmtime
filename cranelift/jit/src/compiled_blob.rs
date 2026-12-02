@@ -292,8 +292,8 @@ impl CompiledBlob {
                     .unwrap();
                     unsafe { write_unaligned(at.cast::<i32>(), pcrel) };
                 }
-                Reloc::S390xTlsGd64 => todo!(),
-                Reloc::S390xTlsGdCall => todo!(),
+                // Reloc::S390xTlsGd64 => todo!(),
+                Reloc::S390xTlsGdCall => {}, // relaxation
 
                 Reloc::Arm64Call => {
                     let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
@@ -379,10 +379,10 @@ impl CompiledBlob {
                     let imm12 = (what as u32 & 0xfff) << 10;
                     unsafe { modify_inst32(iptr, |inst| inst | imm12) };
                 }
-                Reloc::Aarch64TlsDescAdrPage21 => todo!(),
-                Reloc::Aarch64TlsDescLd64Lo12 => todo!(),
-                Reloc::Aarch64TlsDescAddLo12 => todo!(),
-                Reloc::Aarch64TlsDescCall => todo!(),
+                // Reloc::Aarch64TlsDescAdrPage21 => todo!(),
+                // Reloc::Aarch64TlsDescLd64Lo12 => todo!(),
+                // Reloc::Aarch64TlsDescAddLo12 => todo!(),
+                Reloc::Aarch64TlsDescCall => {}, // relaxation
 
                 Reloc::RiscvCallPlt => {
                     // A R_RISCV_CALL_PLT relocation expects auipc+jalr instruction pair.
@@ -460,7 +460,7 @@ impl CompiledBlob {
                         modify_inst32(at, |i| i | ((pcrel & 0xfff) << 20));
                     }
                 }
-                Reloc::RiscvTlsGdHi20 => todo!(),
+                // Reloc::RiscvTlsGdHi20 => todo!(),
 
                 Reloc::PulleyPcRel => {
                     let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
