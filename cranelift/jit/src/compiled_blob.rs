@@ -25,6 +25,13 @@ unsafe fn modify_inst32(iptr: *mut u32, modifier: impl FnOnce(u32) -> u32) {
     iptr.write_unaligned(new_inst);
 }
 
+#[derive(Debug, PartialEq)]
+pub(crate) enum ModuleRelocKind {
+    Regular,
+    TlsId,
+    TlsDesc,
+}
+
 #[derive(Clone)]
 pub(crate) struct CompiledBlob {
     ptr: *mut u8,
@@ -136,19 +143,20 @@ impl CompiledBlob {
 
     pub(crate) fn perform_relocations(
         &self,
-        get_address: impl Fn(&ModuleRelocTarget, bool) -> *const u8,
+        get_address: impl Fn(&ModuleRelocTarget, ModuleRelocKind) -> *const u8,
     ) {
         use std::ptr::write_unaligned;
 
         let mut next_veneer_idx = 0;
         let mut next_got_idx = 0;
-        let relocation_target_addr = |name: &ModuleRelocTarget, addend: Addend, tls: bool| {
-            let addend = isize::try_from(addend).unwrap();
-            get_address(name, tls)
-                .expose_provenance()
-                .checked_add_signed(addend)
-                .unwrap()
-        };
+        let relocation_target_addr =
+            |name: &ModuleRelocTarget, addend: Addend, tls: ModuleRelocKind| {
+                let addend = isize::try_from(addend).unwrap();
+                get_address(name, tls)
+                    .expose_provenance()
+                    .checked_add_signed(addend)
+                    .unwrap()
+            };
         let pcrel_offset = |what: usize, at: *mut u8| {
             i32::try_from(what.cast_signed() - at.expose_provenance().cast_signed())
         };
@@ -173,16 +181,16 @@ impl CompiledBlob {
             let at = unsafe { self.ptr.offset(isize::try_from(offset).unwrap()) };
             match kind {
                 Reloc::Abs4 => {
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     unsafe { write_unaligned(at.cast::<u32>(), u32::try_from(what).unwrap()) };
                 }
                 Reloc::Abs8 => {
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     unsafe { write_unaligned(at.cast::<u64>(), u64::try_from(what).unwrap()) };
                 }
 
                 Reloc::X86PCRel4 => {
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     let pcrel = pcrel_offset(what, at).unwrap();
                     unsafe { write_unaligned(at.cast::<i32>(), pcrel) };
                 }
@@ -193,7 +201,7 @@ impl CompiledBlob {
                     // emitted by the x64 backend) accounts for this, so the instruction
                     // transfers control to `what + 4`. The PLT form additionally permits
                     // resolution through a stub, which the veneer below provides.
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     if let Ok(pcrel) = pcrel_offset(what, at) {
                         unsafe { write_unaligned(at.cast::<i32>(), pcrel) };
                     } else {
@@ -219,7 +227,7 @@ impl CompiledBlob {
                         unsafe { write_unaligned(at.cast::<i32>(), pcrel) };
                     }
                 }
-                Reloc::X86GOTPCRel4 | Reloc::ElfX86_64TlsGd => {
+                Reloc::X86GOTPCRel4 | Reloc::ElfX86_64TlsGd | Reloc::MachOX86_64Tlv => {
                     // This relocation is applied to the 32-bit displacement of a
                     // `mov reg, qword ptr [rip + disp]` instruction that loads the
                     // address of a symbol from its GOT entry. The addend (always -4 as
@@ -227,8 +235,17 @@ impl CompiledBlob {
                     // relative to the end of the instruction, and any symbol offset is
                     // added by a separately emitted instruction, so the GOT entry holds
                     // the address of the symbol itself without the addend applied.
-                    let tls = matches!(kind, Reloc::ElfX86_64TlsGd);
-                    let symbol_addr = get_address(name, tls).expose_provenance();
+
+                    let symbol_addr = get_address(
+                        name,
+                        match kind {
+                            Reloc::X86GOTPCRel4 => ModuleRelocKind::Regular,
+                            Reloc::ElfX86_64TlsGd => ModuleRelocKind::TlsId,
+                            Reloc::MachOX86_64Tlv => ModuleRelocKind::TlsDesc,
+                            _ => unreachable!(),
+                        },
+                    )
+                    .expose_provenance();
 
                     // If the symbol is within displacement range, relax the load to a
                     // `lea` computing its address directly, the same way linkers relax
@@ -270,7 +287,7 @@ impl CompiledBlob {
                     panic!("GOT relocation shouldn't be generated when !is_pic");
                 }
                 Reloc::S390xPCRel32Dbl | Reloc::S390xPLTRel32Dbl => {
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     let pcrel = i32::try_from(
                         (what.cast_signed() - at.expose_provenance().cast_signed()) >> 1,
                     )
@@ -281,7 +298,7 @@ impl CompiledBlob {
                 Reloc::S390xTlsGdCall => todo!(),
 
                 Reloc::Arm64Call => {
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     // The instruction is 32 bits long.
                     let iptr = at.cast::<u32>();
 
@@ -338,7 +355,7 @@ impl CompiledBlob {
                     panic!("GOT relocation shouldn't be generated when !is_pic");
                 }
                 Reloc::Aarch64AdrPrelPgHi21 => {
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     let get_page = |x| x & (!0xfff);
                     // NOTE: This should technically be i33 given that this relocation type allows
                     // a range from -4GB to +4GB, not -2GB to +2GB. But this doesn't really matter
@@ -359,11 +376,15 @@ impl CompiledBlob {
                     unsafe { modify_inst32(iptr, |inst| inst | lo | hi) };
                 }
                 Reloc::Aarch64AddAbsLo12Nc => {
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     let iptr = at.cast::<u32>();
                     let imm12 = (what as u32 & 0xfff) << 10;
                     unsafe { modify_inst32(iptr, |inst| inst | imm12) };
                 }
+                /*
+                MachOAarch64TlsAdrPage21,
+                MachOAarch64TlsAdrPageOff12,
+                */
                 Reloc::Aarch64TlsDescAdrPage21 => todo!(),
                 Reloc::Aarch64TlsDescLd64Lo12 => todo!(),
                 Reloc::Aarch64TlsDescAddLo12 => todo!(),
@@ -375,7 +396,7 @@ impl CompiledBlob {
                     // 1. R_RISCV_PCREL_HI20 on the `auipc`
                     // 2. R_RISCV_PCREL_LO12_I on the `jalr`
 
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     let pcrel = pcrel_offset(what, at).unwrap().cast_unsigned();
 
                     // See https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc#pc-relative-symbol-addresses
@@ -407,7 +428,7 @@ impl CompiledBlob {
                 Reloc::RiscvPCRelHi20 => {
                     // See <https://github.com/riscv-non-isa/riscv-elf-psabi-doc/blob/master/riscv-elf.adoc#pc-relative-symbol-addresses>
                     // for why `0x800` is added here.
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     let pcrel = i32::try_from(
                         what.cast_signed() - at.expose_provenance().cast_signed() + 0x800,
                     )
@@ -429,11 +450,11 @@ impl CompiledBlob {
                         prev_reloc.kind,
                         Reloc::RiscvPCRelHi20 | Reloc::RiscvTlsGdHi20
                     ));
-                    let lo_target = get_address(name, false);
+                    let lo_target = get_address(name, ModuleRelocKind::Regular);
                     let hi_address =
                         unsafe { self.ptr.offset(isize::try_from(prev_reloc.offset).unwrap()) };
                     assert_eq!(lo_target, hi_address);
-                    let hi_target = get_address(&prev_reloc.name, false);
+                    let hi_target = get_address(&prev_reloc.name, ModuleRelocKind::Regular);
                     let pcrel = i32::try_from(
                         hi_target.expose_provenance().cast_signed()
                             - hi_address.expose_provenance().cast_signed(),
@@ -448,7 +469,7 @@ impl CompiledBlob {
                 Reloc::RiscvTlsGdHi20 => todo!(),
 
                 Reloc::PulleyPcRel => {
-                    let what = relocation_target_addr(name, addend, false);
+                    let what = relocation_target_addr(name, addend, ModuleRelocKind::Regular);
                     let pcrel = pcrel_offset(what, at).unwrap();
                     let at = at.cast::<i32>();
                     unsafe {
