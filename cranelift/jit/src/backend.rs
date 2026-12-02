@@ -1,6 +1,7 @@
 //! Defines `JITModule`.
 
 use crate::compiled_blob::ModuleRelocKind;
+use crate::tls::{TlsId, tls_get_addr};
 use crate::{
     compiled_blob::CompiledBlob,
     memory::{BranchProtection, JITMemoryKind, JITMemoryProvider, SystemMemoryProvider},
@@ -17,15 +18,12 @@ use cranelift_module::{
     ModuleReloc, ModuleRelocTarget, ModuleResult,
 };
 use log::info;
-use std::cell::{RefCell, UnsafeCell};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
-use std::ffi::{CString, c_void};
+use std::ffi::CString;
 use std::io::Write;
-use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::{ptr, slice};
+use std::sync::Arc;
 use target_lexicon::{Architecture, BinaryFormat, PointerWidth};
 
 const WRITABLE_DATA_ALIGNMENT: u64 = 0x8;
@@ -313,9 +311,7 @@ impl JITModule {
                                     }
                                     BinaryFormat::Macho => {
                                         if let Some(ptr) = self.lookup_symbol(name) {
-                                            TlsId::macho_native(unsafe {
-                                                &*ptr.cast::<MachoTlvDescriptor>()
-                                            })
+                                            unsafe { TlsId::macho_native(ptr) }
                                         } else {
                                             panic!("can't resolve TLS symbol {name}");
                                         }
@@ -422,15 +418,9 @@ impl JITModule {
             let decl = self.declarations.get_data_decl(data);
             assert!(decl.linkage.is_definable());
             if decl.tls {
-                let id = self.compiled_tls_objects[data]
+                let tls_id = self.compiled_tls_objects[data]
                     .expect("data object must be compiled before it can be finalized");
-                match &TLS_DEF.lock().unwrap()[&id] {
-                    TlsDef::Template(template) => {
-                        template.perform_relocations(|name, tls| self.get_address_inner(name, tls));
-                    }
-                    TlsDef::LookupNative(_) => {}
-                    TlsDef::MachoNative(_) => {}
-                }
+                tls_id.perform_relocations(|name, tls| self.get_address_inner(name, tls));
             } else {
                 let data = self.compiled_data_objects[data]
                     .as_ref()
@@ -802,96 +792,3 @@ const _ASSERT_JIT_MODULE_IS_SEND: () = {
     const fn assert_is_send<T: Send>() {}
     assert_is_send::<JITModule>();
 };
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-struct TlsId(usize);
-
-impl TlsId {
-    fn new() -> Self {
-        static NEXT_TLS_ID: AtomicUsize = AtomicUsize::new(0);
-        Self(NEXT_TLS_ID.fetch_add(1, Ordering::Relaxed))
-    }
-
-    fn template(compiled_blob: CompiledBlob) -> Self {
-        let id = TlsId::new();
-        TLS_DEF
-            .lock()
-            .unwrap()
-            .insert(id, TlsDef::Template(compiled_blob));
-        id
-    }
-
-    fn lookup_native(lookup_symbol: Box<dyn Fn() -> *mut c_void + Send + Sync>) -> Self {
-        let id = TlsId::new();
-        TLS_DEF
-            .lock()
-            .unwrap()
-            .insert(id, TlsDef::LookupNative(lookup_symbol));
-        id
-    }
-
-    fn macho_native(tlv_desc: &'static MachoTlvDescriptor) -> Self {
-        let id = TlsId::new();
-        TLS_DEF
-            .lock()
-            .unwrap()
-            .insert(id, TlsDef::MachoNative(tlv_desc));
-        id
-    }
-
-    fn symbol_addr(&self) -> *const u8 {
-        // Use the TLS id itself as the address to put in the TLS GOT slot for this symbol
-        ptr::without_provenance(self.0)
-    }
-}
-
-#[repr(C)]
-struct MachoTlvDescriptor {
-    thunk: extern "C" fn(&MachoTlvDescriptor) -> *mut c_void,
-    key: usize,
-    offset: usize,
-}
-
-enum TlsDef {
-    Template(CompiledBlob),
-    LookupNative(Box<dyn Fn() -> *mut c_void + Send + Sync>),
-    MachoNative(&'static MachoTlvDescriptor),
-}
-
-static TLS_DEF: Mutex<BTreeMap<TlsId, TlsDef>> = Mutex::new(BTreeMap::new());
-
-thread_local! {
-    static TLS_PTR: RefCell<BTreeMap<TlsId, *mut c_void>> = RefCell::new(BTreeMap::new());
-    static TLS_DATA: RefCell<Vec<UnsafeCell<Box<[MaybeUninit<u8>]>>>> = RefCell::new(Vec::new());
-}
-
-unsafe extern "C" fn tls_get_addr(id: &TlsId) -> *mut c_void {
-    println!("{:p} {:x?}", id, *id);
-
-    TLS_PTR.with_borrow_mut(|tls_ptr| {
-        *tls_ptr.entry(*id).or_insert_with(|| {
-            let tls_template = TLS_DEF.lock().unwrap();
-            match &tls_template[id] {
-                TlsDef::Template(template) => {
-                    let template_data = unsafe {
-                        slice::from_raw_parts(
-                            template.ptr().cast::<MaybeUninit<u8>>(),
-                            template.size(),
-                        )
-                    };
-                    let data: UnsafeCell<Box<[MaybeUninit<u8>]>> =
-                        UnsafeCell::new(template_data.to_vec().into_boxed_slice());
-                    TLS_DATA.with_borrow_mut(|tls_data| {
-                        let data = tls_data.push_mut(data);
-                        unsafe { *data.get().cast::<*mut [u8]>() }.cast::<c_void>()
-                    })
-                }
-                // FIXME dlsym returns tlv descriptor on macOS. also we can cache the tlv descriptor on macOS
-                // FIXME does windows dlsym equivalent work on tls variables?
-                TlsDef::LookupNative(symbol_lookup) => symbol_lookup(),
-                TlsDef::MachoNative(tlv_desc) => (tlv_desc.thunk)(tlv_desc),
-            }
-        })
-    })
-}
