@@ -29,7 +29,6 @@ unsafe fn modify_inst32(iptr: *mut u32, modifier: impl FnOnce(u32) -> u32) {
 pub(crate) enum ModuleRelocKind {
     Regular,
     TlsId,
-    TlsDesc,
 }
 
 #[derive(Clone)]
@@ -227,7 +226,7 @@ impl CompiledBlob {
                         unsafe { write_unaligned(at.cast::<i32>(), pcrel) };
                     }
                 }
-                Reloc::X86GOTPCRel4 | Reloc::ElfX86_64TlsGd | Reloc::MachOX86_64Tlv => {
+                Reloc::X86GOTPCRel4 | Reloc::ElfX86_64TlsGd => {
                     // This relocation is applied to the 32-bit displacement of a
                     // `mov reg, qword ptr [rip + disp]` instruction that loads the
                     // address of a symbol from its GOT entry. The addend (always -4 as
@@ -241,7 +240,6 @@ impl CompiledBlob {
                         match kind {
                             Reloc::X86GOTPCRel4 => ModuleRelocKind::Regular,
                             Reloc::ElfX86_64TlsGd => ModuleRelocKind::TlsId,
-                            Reloc::MachOX86_64Tlv => ModuleRelocKind::TlsDesc,
                             _ => unreachable!(),
                         },
                     )
@@ -381,10 +379,6 @@ impl CompiledBlob {
                     let imm12 = (what as u32 & 0xfff) << 10;
                     unsafe { modify_inst32(iptr, |inst| inst | imm12) };
                 }
-                /*
-                MachOAarch64TlsAdrPage21,
-                MachOAarch64TlsAdrPageOff12,
-                */
                 Reloc::Aarch64TlsDescAdrPage21 => todo!(),
                 Reloc::Aarch64TlsDescLd64Lo12 => todo!(),
                 Reloc::Aarch64TlsDescAddLo12 => todo!(),

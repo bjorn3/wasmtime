@@ -84,16 +84,10 @@ impl JITBuilder {
             "false"
         };
         flag_builder.set("is_pic", is_pic).unwrap();
+        flag_builder.set("tls_model", "elf_gd").unwrap();
         let isa_builder = cranelift_native::builder().unwrap_or_else(|msg| {
             panic!("host machine is not supported: {msg}");
         });
-        match isa_builder.triple().binary_format {
-            BinaryFormat::Elf => flag_builder.set("tls_model", "elf_gd").unwrap(),
-            BinaryFormat::Macho => flag_builder.set("tls_model", "macho").unwrap(),
-            // COFF doesn't support exporting TLS variables from DLLs. Same likely applies to XCOFF.
-            BinaryFormat::Coff | BinaryFormat::Xcoff => {}
-            BinaryFormat::Wasm | BinaryFormat::Unknown | _ => {}
-        }
 
         let isa = isa_builder.finish(settings::Flags::new(flag_builder))?;
         Ok(Self::with_isa(isa, libcall_names))
@@ -274,13 +268,12 @@ impl JITModule {
                             Some(tls_id) => return tls_id.symbol_addr(),
                             None => {}
                         },
-                        ModuleRelocKind::TlsDesc => todo!(),
                     }
                     let decl = self.declarations.get_data_decl(data_id);
                     if !decl.tls {
                         assert_eq!(tls, ModuleRelocKind::Regular);
                     } else {
-                        assert!(tls == ModuleRelocKind::TlsId || tls == ModuleRelocKind::TlsDesc);
+                        assert_eq!(tls, ModuleRelocKind::TlsId);
                     }
                     (&decl.name, decl.linkage)
                 };
@@ -298,36 +291,43 @@ impl JITModule {
                         }
                     }
                     ModuleRelocKind::TlsId => {
-                        assert_eq!(self.isa.triple().binary_format, BinaryFormat::Elf);
                         self.tls_symbols
                             .borrow_mut()
                             .entry(name.to_owned())
                             .or_insert_with(|| {
-                                let lookup_symbols = Arc::clone(&self.lookup_symbols);
-                                let name = name.to_owned();
-                                TlsId::native(Box::new(move || {
-                                    lookup_symbols
-                                        .iter()
-                                        .rev() // Try last lookup function first
-                                        .find_map(|lookup| lookup(&name))
-                                        .unwrap_or_else(|| {
-                                            panic!("failed to find TLS symbol {name}")
-                                        })
-                                        .cast_mut()
-                                        .cast()
-                                }))
+                                match self.isa.triple().binary_format {
+                                    BinaryFormat::Elf => {
+                                        let lookup_symbols = Arc::clone(&self.lookup_symbols);
+                                        let name = name.to_owned();
+                                        TlsId::lookup_native(Box::new(move || {
+                                            lookup_symbols
+                                                .iter()
+                                                .rev() // Try last lookup function first
+                                                .find_map(|lookup| lookup(&name))
+                                                .unwrap_or_else(|| {
+                                                    panic!("can't resolve TLS symbol {name}");
+                                                })
+                                                .cast_mut()
+                                                .cast()
+                                        }))
+                                    }
+                                    BinaryFormat::Macho => {
+                                        if let Some(ptr) = self.lookup_symbol(name) {
+                                            TlsId::macho_native(unsafe {
+                                                &*ptr.cast::<MachoTlvDescriptor>()
+                                            })
+                                        } else {
+                                            panic!("can't resolve TLS symbol {name}");
+                                        }
+                                    }
+                                    // COFF doesn't support exporting TLS variables from DLLs. Same likely applies to XCOFF.
+                                    BinaryFormat::Coff | BinaryFormat::Xcoff => panic!(
+                                        "COFF doesn't support exporting TLS variables from DLLs"
+                                    ),
+                                    BinaryFormat::Wasm | BinaryFormat::Unknown | _ => todo!(),
+                                }
                             })
                             .symbol_addr()
-                    }
-                    ModuleRelocKind::TlsDesc => {
-                        assert_eq!(self.isa.triple().binary_format, BinaryFormat::Macho);
-                        if let Some(ptr) = self.lookup_symbol(name) {
-                            ptr
-                        } else if linkage == Linkage::Preemptible {
-                            0 as *const u8
-                        } else {
-                            panic!("can't resolve symbol {name}");
-                        }
                     }
                 }
             }
@@ -425,10 +425,11 @@ impl JITModule {
                 let id = self.compiled_tls_objects[data]
                     .expect("data object must be compiled before it can be finalized");
                 match &TLS_DEF.lock().unwrap()[&id] {
-                    TlsDef::Template(template, _tls_desc) => {
+                    TlsDef::Template(template) => {
                         template.perform_relocations(|name, tls| self.get_address_inner(name, tls));
                     }
-                    TlsDef::Native(_) => {}
+                    TlsDef::LookupNative(_) => {}
+                    TlsDef::MachoNative(_) => {}
                 }
             } else {
                 let data = self.compiled_data_objects[data]
@@ -814,47 +815,48 @@ impl TlsId {
 
     fn template(compiled_blob: CompiledBlob) -> Self {
         let id = TlsId::new();
-        TLS_DEF.lock().unwrap().insert(
-            id,
-            TlsDef::Template(
-                compiled_blob,
-                TlsDesc {
-                    entry: tlsdesc_get_addr,
-                    id,
-                },
-            ),
-        );
+        TLS_DEF
+            .lock()
+            .unwrap()
+            .insert(id, TlsDef::Template(compiled_blob));
         id
     }
 
-    fn native(lookup_symbol: Box<dyn Fn() -> *mut c_void + Send + Sync>) -> Self {
+    fn lookup_native(lookup_symbol: Box<dyn Fn() -> *mut c_void + Send + Sync>) -> Self {
         let id = TlsId::new();
         TLS_DEF
             .lock()
             .unwrap()
-            .insert(id, TlsDef::Native(lookup_symbol));
+            .insert(id, TlsDef::LookupNative(lookup_symbol));
         id
     }
 
-    // FIXME return pointer to TlvDescriptor on Mach-O
+    fn macho_native(tlv_desc: &'static MachoTlvDescriptor) -> Self {
+        let id = TlsId::new();
+        TLS_DEF
+            .lock()
+            .unwrap()
+            .insert(id, TlsDef::MachoNative(tlv_desc));
+        id
+    }
+
     fn symbol_addr(&self) -> *const u8 {
         // Use the TLS id itself as the address to put in the TLS GOT slot for this symbol
         ptr::without_provenance(self.0)
     }
 }
 
-/// This type has the entry/thunk at the same offset as both Mach-O's tlv_descriptor and
-/// ELF's tlsdesc and with identical ABI. As such interpreting this type as tlv_descriptor
-/// or tlsdesc struct in the jitted code is fine.
 #[repr(C)]
-struct TlsDesc {
-    entry: extern "C" fn(&TlsDesc) -> *mut c_void,
-    id: TlsId,
+struct MachoTlvDescriptor {
+    thunk: extern "C" fn(&MachoTlvDescriptor) -> *mut c_void,
+    key: usize,
+    offset: usize,
 }
 
 enum TlsDef {
-    Template(CompiledBlob, TlsDesc),
-    Native(Box<dyn Fn() -> *mut c_void + Send + Sync>),
+    Template(CompiledBlob),
+    LookupNative(Box<dyn Fn() -> *mut c_void + Send + Sync>),
+    MachoNative(&'static MachoTlvDescriptor),
 }
 
 static TLS_DEF: Mutex<BTreeMap<TlsId, TlsDef>> = Mutex::new(BTreeMap::new());
@@ -864,33 +866,6 @@ thread_local! {
     static TLS_DATA: RefCell<Vec<UnsafeCell<Box<[MaybeUninit<u8>]>>>> = RefCell::new(Vec::new());
 }
 
-extern "C" fn tlsdesc_get_addr(desc: &TlsDesc) -> *mut c_void {
-    println!("{:p} {:x?}", desc, desc.id);
-
-    TLS_PTR.with_borrow_mut(|tls_ptr| {
-        *tls_ptr.entry(desc.id).or_insert_with(|| {
-            let tls_template = TLS_DEF.lock().unwrap();
-            match &tls_template[&desc.id] {
-                TlsDef::Template(template, _tls_desc) => {
-                    let template_data = unsafe {
-                        slice::from_raw_parts(
-                            template.ptr().cast::<MaybeUninit<u8>>(),
-                            template.size(),
-                        )
-                    };
-                    let data: UnsafeCell<Box<[MaybeUninit<u8>]>> =
-                        UnsafeCell::new(template_data.to_vec().into_boxed_slice());
-                    TLS_DATA.with_borrow_mut(|tls_data| {
-                        let data = tls_data.push_mut(data);
-                        unsafe { *data.get().cast::<*mut [u8]>() }.cast::<c_void>()
-                    })
-                }
-                TlsDef::Native(_) => unreachable!(),
-            }
-        })
-    })
-}
-
 unsafe extern "C" fn tls_get_addr(id: &TlsId) -> *mut c_void {
     println!("{:p} {:x?}", id, *id);
 
@@ -898,7 +873,7 @@ unsafe extern "C" fn tls_get_addr(id: &TlsId) -> *mut c_void {
         *tls_ptr.entry(*id).or_insert_with(|| {
             let tls_template = TLS_DEF.lock().unwrap();
             match &tls_template[id] {
-                TlsDef::Template(template, _tls_desc) => {
+                TlsDef::Template(template) => {
                     let template_data = unsafe {
                         slice::from_raw_parts(
                             template.ptr().cast::<MaybeUninit<u8>>(),
@@ -914,7 +889,8 @@ unsafe extern "C" fn tls_get_addr(id: &TlsId) -> *mut c_void {
                 }
                 // FIXME dlsym returns tlv descriptor on macOS. also we can cache the tlv descriptor on macOS
                 // FIXME does windows dlsym equivalent work on tls variables?
-                TlsDef::Native(symbol_lookup) => symbol_lookup(),
+                TlsDef::LookupNative(symbol_lookup) => symbol_lookup(),
+                TlsDef::MachoNative(tlv_desc) => (tlv_desc.thunk)(tlv_desc),
             }
         })
     })
